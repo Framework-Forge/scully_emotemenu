@@ -1,4 +1,6 @@
-local preview = {}
+local animation = pr_lib.load('client.modules.animation')
+local pedTypes = pr_lib.load('client.data.ped_types')
+local preview = { id = 0, props = {} }
 
 ---Finish an emote preview
 function preview.finish()
@@ -10,7 +12,8 @@ function preview.finish()
         end
     end
 
-    DeleteEntity(preview.ped)
+    if preview.ped and DoesEntityExist(preview.ped) then DeleteEntity(preview.ped) end
+    preview.ped, preview.props = nil, {}
 end
 
 ---Create the preview ped
@@ -72,49 +75,41 @@ end
 ---Preview an emote
 ---@param data table
 function preview.showEmote(data)
-    if preview.ped and DoesEntityExist(preview.ped) then
-        preview.finish()
+    if PlayerState.isLimited then return end
+    if data.NSFW and Config.enableNSFWEmotes == 'limited' and not PlayerState.allowNSFWEmotes then
+        Utils.notify('error', locale('nsfw_limited'))
+        return
+    end
+
+    preview.id = preview.id + 1
+    local previewId = preview.id
+    preview.finish()
+
+    local dictionaryName, animationName = animation.pick(data)
+    if not animation.request(dictionaryName) then
+        if previewId == preview.id then Utils.notify('error', locale('not_valid_emote')) end
+        return
+    end
+
+    if previewId ~= preview.id then
+        RemoveAnimDict(dictionaryName)
+        return
     end
 
     local previewModel
-
-    if data.PedTypes then
-        local pedType = data.PedTypes[math.random(1, #data.PedTypes)]
-        previewModel = PedTypes[pedType][math.random(1, #PedTypes[pedType])]
+    if data.PedTypes and #data.PedTypes > 0 then
+        local allowed = pedTypes[data.PedTypes[math.random(#data.PedTypes)]]
+        if allowed and #allowed > 0 then previewModel = allowed[math.random(#allowed)] end
     end
 
-    if not preview.id then preview.id = 0 end
-
-    preview.id = preview.id + 1
-
-    local previewId = preview.id
-
-    preview.ped = preview.createPreviewPed(previewModel)
-    preview.props = {}
-
+    local ok, ped = pcall(preview.createPreviewPed, previewModel)
+    if not ok or not ped or ped == 0 or previewId ~= preview.id then
+        if ok and ped and ped ~= 0 then DeleteEntity(ped) end
+        RemoveAnimDict(dictionaryName)
+        return
+    end
+    preview.ped = ped
     local duration, movementFlag = nil, 0
-    local dictionaryName, animationName = data.Dictionary, data.Animation
-
-    if type(dictionaryName) == 'table' and type(animationName) == 'table' then
-        local randomIndex = math.random(1, #animationName)
-
-        dictionaryName = dictionaryName[randomIndex]
-        animationName = animationName[randomIndex]
-    end
-
-    local isValid = pr_lib.requestAnimDict(dictionaryName)
-
-    if not isValid then
-        Utils.notify('error', locale('not_valid_emote'))
-        DeleteEntity(preview.ped)
-        return
-    end
-
-    if data.NSFW and Config.enableNSFWEmotes == 'limited' and not PlayerState.allowNSFWEmotes then
-        Utils.notify('error', locale('nsfw_limited'))
-        DeleteEntity(preview.ped)
-        return
-    end
 
     local options = data.Options
 
@@ -122,25 +117,17 @@ function preview.showEmote(data)
         duration = options.Duration
 
         if options.Delay then Wait(options.Delay) end
-
+        if previewId ~= preview.id then
+            RemoveAnimDict(dictionaryName)
+            return
+        end
         if options.Flags then
             movementFlag = options.Flags.Stuck and 50 or options.Flags.Move and 51 or options.Flags.Loop and 1 or movementFlag
-
-            if options.Flags.Loop then
-                lastEmote, lastVariant = data, variation
-            end
         end
 
         if options.Props then
             for i = 1, #options.Props do
                 local prop = options.Props[i]
-                
-                if variation then
-                    if prop.Variations and prop.Variations[variation] then
-                        prop.Variant = prop.Variations[variation]
-                    end
-                end
-
                 local previewProp = {
                     hash = joaat(prop.Name),
                     bone = prop.Bone,
@@ -149,13 +136,17 @@ function preview.showEmote(data)
                     hasPtfx = (options and options.Ptfx and options.Ptfx.AttachToProp)
                 }
 
-                pr_lib.requestModel(previewProp.hash)
-
-                local previewCoords = GetEntityCoords(preview.ped)
+                local requested, model = pcall(pr_lib.requestModel, previewProp.hash)
+                if not requested or not model or previewId ~= preview.id then
+                    if requested and model then SetModelAsNoLongerNeeded(previewProp.hash) end
+                    RemoveAnimDict(dictionaryName)
+                    if previewId == preview.id then preview.finish() end
+                    return
+                end
+                local previewCoords = GetEntityCoords(ped)
                 local object = CreateObject(previewProp.hash, previewCoords.x, previewCoords.y, previewCoords.z, false, false, false)
-
-                SetEntityCollision(object, false, false)
-                AttachEntityToEntity(object, preview.ped, GetPedBoneIndex(preview.ped, previewProp.bone), previewProp.placement[1].x, previewProp.placement[1].y, previewProp.placement[1].z, previewProp.placement[2].x, previewProp.placement[2].y, previewProp.placement[2].z, true, true, false, true, 1, true)
+                SetEntityCollision(object, false, true)
+                AttachEntityToEntity(object, ped, GetPedBoneIndex(ped, previewProp.bone), previewProp.placement[1].x, previewProp.placement[1].y, previewProp.placement[1].z, previewProp.placement[2].x, previewProp.placement[2].y, previewProp.placement[2].z, true, true, false, true, 1, true)
                 SetEntityAlpha(object, 254, false)
                 SetModelAsNoLongerNeeded(previewProp.hash)
 
@@ -167,22 +158,15 @@ function preview.showEmote(data)
         end
     end
 
-    TaskPlayAnim(preview.ped, dictionaryName, animationName, 2.0, 2.0, duration or -1, movementFlag, 0, false, false, false)
+    TaskPlayAnim(ped, dictionaryName, animationName, 2.0, 2.0, duration or -1, movementFlag, 0, false, false, false)
     RemoveAnimDict(dictionaryName)
 
-    local secondaryEmote = (options and options.SecondaryEmote)
-
-    if secondaryEmote then
-        local isSecondaryValid = pr_lib.requestAnimDict(secondaryEmote.Dictionary, 1000)
-
-        if not isSecondaryValid then
-            Utils.notify('error', locale('not_valid_emote'))
-            DeleteEntity(preview.ped)
-            return
+    local secondary = options and options.SecondaryEmote
+    if secondary and animation.request(secondary.Dictionary, 1000) then
+        if previewId == preview.id then
+            TaskPlayAnim(ped, secondary.Dictionary, secondary.Animation, 2.0, 2.0, secondary.Duration or -1, 51, 0, false, false, false)
         end
-
-        TaskPlayAnim(preview.ped, secondaryEmote.Dictionary, secondaryEmote.Animation, 2.0, 2.0, secondaryEmote.Duration or -1, 51, 0, false, false, false)
-        RemoveAnimDict(secondaryEmote.Dictionary)
+        RemoveAnimDict(secondary.Dictionary)
     end
 
     Wait(5000)

@@ -5,7 +5,7 @@ game 'gta5'
 
 name 'scully_emotemenu'
 author 'https://discord.gg/scully'
-version '2.0.11'
+version '2.0.12'
 
 dependencies {
     '/server:7290',
@@ -48,6 +48,7 @@ files {
     'client/data/scenario_models.lua',
     'client/modules/handsup.lua',
     'client/modules/kvp.lua',
+    'client/modules/animation.lua',
     'client/modules/placement.lua',
     'client/modules/point.lua',
     'client/modules/preview.lua',

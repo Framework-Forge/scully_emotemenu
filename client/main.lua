@@ -23,6 +23,9 @@ PlayerState = pr_lib.load('client.modules.state')
 local pedTypes = pr_lib.load('client.data.ped_types')
 local scenarioModels = pr_lib.load('client.data.scenario_models')
 local placement = pr_lib.load('client.modules.placement')
+local animation = pr_lib.load('client.modules.animation')
+local emoteAttempt = 0
+local blockingAim = false
 local keybinds = {}
 local registeredEmotes = {}
 local pedProps = {}
@@ -46,11 +49,75 @@ function GetLastEmote()
 end
 exports('getLastEmote', GetLastEmote)
 
+-- Keyboard/mouse and controller bindings for aim and attack, including in vehicles.
+local combatControls = { 24, 25, 68, 69, 70, 91, 92, 257 }
+local guardedEmote
+
+local function combatInputPressed()
+    for _, control in ipairs(combatControls) do
+        if IsControlPressed(0, control) or IsDisabledControlPressed(0, control) then return true end
+    end
+    return false
+end
+
+local function markEmotePlaying(isPlaying)
+    PlayerState:set('isInEmote', true, true)
+    if not Config.enableAimShootBlock then return end
+
+    guardedEmote = {
+        isPlaying = isPlaying,
+        -- Native tasks may take a few frames to start.
+        activeUntil = GetGameTimer() + 750,
+        nextCheck = 0,
+        inputReady = not IsNuiFocused() and not combatInputPressed(),
+    }
+    if blockingAim then return end
+
+    blockingAim = true
+    CreateThread(function()
+        while PlayerState.isInEmote do
+            local emote = guardedEmote
+            local now = GetGameTimer()
+            if now >= emote.nextCheck then
+                emote.nextCheck = now + 100
+                if emote.isPlaying() then
+                    emote.activeUntil = now + 150
+                elseif now >= emote.activeUntil then
+                    break
+                end
+            end
+
+            if not IsNuiFocused() and not IsPauseMenuActive() and not PlayerState.isLimited then
+                local pressingCombat = combatInputPressed()
+                if emote.inputReady and pressingCombat then
+                    -- Skip the exit animation so it cannot hold the controls again.
+                    PlayerState.lastEmote = nil
+                    CancelEmote(true)
+                    break
+                end
+                emote.inputReady = not pressingCombat
+            else
+                emote.inputReady = false
+            end
+
+            DisableControlAction(0, 25, true)
+            DisablePlayerFiring(pr_lib.cache.playerId, true)
+            Wait(0)
+        end
+        guardedEmote = nil
+        blockingAim = false
+    end)
+end
+
 ---Play an emote or scenario
 ---@param data table
 ---@param variation? number
 function PlayEmote(data, variation)
     if PlayerState.isLimited then return end
+    if type(data) ~= 'table' then
+        Utils.notify('error', locale('not_valid_emote'))
+        return
+    end
 
     if data.Synchronized and not data.StartSynchronized then
         local coords = GetEntityCoords(pr_lib.cache.ped)
@@ -122,21 +189,6 @@ function PlayEmote(data, variation)
         return
     end
 
-    if Config.enableAimShootBlock then
-        CreateThread(function()
-            while PlayerState.isInEmote do
-                Wait(0)
-
-                DisableControlAction(0, 25, true)
-                DisablePlayerFiring(pr_lib.cache.playerId, true)
-            end
-
-            CancelEmote()
-        end)
-    end
-
-    local duration, movementFlag = nil, pr_lib.cache.vehicle and 51 or 0
-
     if not Config.enableEmotesInVehicles and pr_lib.cache.vehicle then
         Utils.notify('error', locale('not_in_vehicle'))
         return
@@ -147,9 +199,14 @@ function PlayEmote(data, variation)
 
     if emoteCooldown and (gameTimer - emoteCooldown) < Config.emoteCooldown then return end
 
+    if data.NSFW and Config.enableNSFWEmotes == 'limited' and not PlayerState.allowNSFWEmotes then
+        Utils.notify('error', locale('nsfw_limited'))
+        return
+    end
+
+    emoteAttempt = emoteAttempt + 1
+    local attempt, ped = emoteAttempt, pr_lib.cache.ped
     PlayerState:set('emoteCooldown', gameTimer, true)
-    PlayerState:set('emoteProps', nil, true)
-    PlayerState:set('emotePtfx', false, true)
 
     if data.Scenario then
         PlayScenario(data.Scenario)
@@ -162,34 +219,30 @@ function PlayEmote(data, variation)
         return
     end
 
-    local dictionaryName, animationName = data.Dictionary, data.Animation
-
-    if type(dictionaryName) == 'table' and type(animationName) == 'table' then
-        local randomIndex = math.random(1, #animationName)
-
-        dictionaryName = dictionaryName[randomIndex]
-        animationName = animationName[randomIndex]
-    end
-
-    local isValid = pr_lib.requestAnimDict(dictionaryName)
-
-    if not isValid then
-        Utils.notify('error', locale('not_valid_emote'))
-        return
-    end
-
-    if data.NSFW and Config.enableNSFWEmotes == 'limited' and not PlayerState.allowNSFWEmotes then
-        Utils.notify('error', locale('nsfw_limited'))
+    local dictionaryName, animationName = animation.pick(data)
+    if not animation.request(dictionaryName) then
+        if attempt == emoteAttempt then Utils.notify('error', locale('not_valid_emote')) end
         return
     end
 
     local options = data.Options
+    local secondary = options and options.SecondaryEmote
+    local secondaryLoaded = secondary and animation.request(secondary.Dictionary, 1000)
+    if options and options.Delay then Wait(options.Delay) end
+
+    if attempt ~= emoteAttempt or ped ~= pr_lib.cache.ped or PlayerState.isLimited
+        or (pr_lib.cache.vehicle and not Config.enableEmotesInVehicles) then
+        RemoveAnimDict(dictionaryName)
+        if secondaryLoaded then RemoveAnimDict(secondary.Dictionary) end
+        return
+    end
+
+    PlayerState:set('emoteProps', nil, true)
+    PlayerState:set('emotePtfx', false, true)
+    PlayerState.lastEmote = nil
+    local duration, movementFlag = options and options.Duration, pr_lib.cache.vehicle and 51 or 0
 
     if options then
-        duration = options.Duration
-
-        if options.Delay then Wait(options.Delay) end
-
         if not pr_lib.cache.vehicle and options.Flags then
             movementFlag = options.Flags.Stuck and 50 or options.Flags.Move and 51 or options.Flags.Loop and 1 or movementFlag
 
@@ -251,37 +304,33 @@ function PlayEmote(data, variation)
         end
     end
 
+    if IsPedUsingAnyScenario(ped) then ClearPedTasks(ped) end
+
     if data.Advanced then
         local coords = data.Advanced.Coords
 
-        TaskPlayAnimAdvanced(pr_lib.cache.ped, dictionaryName, animationName, coords.x, coords.y, coords.z, 0, 0, data.Advanced.Heading, 2.0, 2.0, duration or -1, movementFlag, 1.0, false, false)
+        TaskPlayAnimAdvanced(ped, dictionaryName, animationName, coords.x, coords.y, coords.z, 0, 0, data.Advanced.Heading, 2.0, 2.0, duration or -1, movementFlag, 1.0, false, false)
     else
-        TaskPlayAnim(pr_lib.cache.ped, dictionaryName, animationName, 2.0, 2.0, duration or -1, movementFlag, 0, false, false, false)
+        TaskPlayAnim(ped, dictionaryName, animationName, 2.0, 2.0, duration or -1, movementFlag, 0, false, false, false)
     end
 
+    if secondaryLoaded then
+        TaskPlayAnim(ped, secondary.Dictionary, secondary.Animation, 2.0, 2.0, secondary.Duration or -1, 51, 0, false, false, false)
+        if secondary.Dictionary ~= dictionaryName then RemoveAnimDict(secondary.Dictionary) end
+    end
     RemoveAnimDict(dictionaryName)
 
-    local secondaryEmote = (options and options.SecondaryEmote)
-
-    if secondaryEmote then
-        local isSecondaryValid = pr_lib.requestAnimDict(secondaryEmote.Dictionary, 1000)
-
-        if not isSecondaryValid then
-            Utils.notify('error', locale('not_valid_emote'))
-            return
-        end
-
-        TaskPlayAnim(pr_lib.cache.ped, secondaryEmote.Dictionary, secondaryEmote.Animation, 2.0, 2.0, secondaryEmote.Duration or -1, 51, 0, false, false, false)
-        RemoveAnimDict(secondaryEmote.Dictionary)
-    end
-
-    PlayerState:set('isInEmote', true, true)
+    markEmotePlaying(function()
+        return ped == pr_lib.cache.ped and (IsEntityPlayingAnim(ped, dictionaryName, animationName, 3)
+            or (secondaryLoaded and IsEntityPlayingAnim(ped, secondary.Dictionary, secondary.Animation, 3)))
+    end)
 end
 exports('playEmote', PlayEmote)
 
 ---Cancel an emote or scenario
 ---@param skipReset? boolean
 function CancelEmote(skipReset)
+    emoteAttempt = emoteAttempt + 1
     if PlayerState.isInEmote and not PlayerState.isLimited then
         :: cancelEmote ::
 
@@ -322,15 +371,17 @@ function CancelEmote(skipReset)
             if exitEmoteName then
                 local exitEmote = ExitEmotes[exitEmoteName]
 
-                PlayEmote(exitEmote)
-
-                if (exitEmote and exitEmote.Options and exitEmote.Options.Duration) then
-                    Wait(exitEmote.Options.Duration)
-    
-                    goto cancelEmote
+                if exitEmote then
+                    PlayEmote(exitEmote)
+                    if PlayerState.isInEmote then
+                        local duration = exitEmote.Options and exitEmote.Options.Duration
+                        if not duration then return end
+                        local exitAttempt = emoteAttempt
+                        Wait(duration)
+                        if exitAttempt == emoteAttempt then goto cancelEmote end
+                        return
+                    end
                 end
-                
-                return
             end
         end
 
@@ -388,16 +439,21 @@ exports('getCurrentWalk', GetCurrentWalk)
 ---Set the players current walk style
 ---@param name string
 function SetWalk(name)
-    pr_lib.requestAnimSet(name, 1000)
+    local ok, loaded = pcall(pr_lib.requestAnimSet, name, 1000)
+    if not ok or not loaded then
+        Utils.notify('error', locale('not_valid_walk'))
+        return
+    end
     SetPedMovementClipset(pr_lib.cache.ped, name, 0.2)
     RemoveAnimSet(name)
 
     if Config.preventWalkStyleAbuse then
         local dict = Utils.isPedMale(pr_lib.cache.ped) and 'move_m@multiplayer' or 'move_f@multiplayer'
 
-        pr_lib.requestAnimDict(dict)
-        SetPedAlternateMovementAnim(pr_lib.cache.ped, 2, dict, 'run', 0, true)
-        RemoveAnimDict(dict)
+        if animation.request(dict) then
+            SetPedAlternateMovementAnim(pr_lib.cache.ped, 2, dict, 'run', 0, true)
+            RemoveAnimDict(dict)
+        end
     end
 
     KVP.update('walkstyle', name)
@@ -411,7 +467,7 @@ function ResetWalk()
     KVP.delete('walkstyle')
     PlayerState:set('walkstyle', nil, true)
 end
-exports('resetWalk', resetWalk)
+exports('resetWalk', ResetWalk)
 
 ---Set the players current walk style using the command
 ---@param command string
@@ -445,8 +501,14 @@ function PlayScenario(name)
     end
 
     ClearPedTasks(pr_lib.cache.ped)
-    TaskStartScenarioInPlace(pr_lib.cache.ped, name, 0, true)
-    PlayerState:set('isInEmote', true, true)
+    PlayerState.lastEmote = nil
+    PlayerState:set('emoteProps', nil, true)
+    PlayerState:set('emotePtfx', false, true)
+    local ped = pr_lib.cache.ped
+    TaskStartScenarioInPlace(ped, name, 0, true)
+    markEmotePlaying(function()
+        return ped == pr_lib.cache.ped and IsPedUsingScenario(ped, name)
+    end)
 end
 
 ---Get the players current expression
@@ -513,7 +575,7 @@ function PlayRegisteredEmote(emote)
         return
     end
 
-    PlayEmote(emote)
+    PlayEmote(registeredEmote)
 end
 exports('playRegisteredEmote', PlayRegisteredEmote)
 

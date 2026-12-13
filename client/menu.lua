@@ -1,4 +1,104 @@
 local preview = pr_lib.load('client.modules.preview')
+local animation = pr_lib.load('client.modules.animation')
+local favorites = KVP.getTable('favorites')
+if type(favorites) ~= 'table' then favorites = {} end
+
+local favoriteMenuId = 'emotemenu_favorites'
+local favoriteRadialId = 'emotemenu_radial_favorites'
+local emoteIndex = {}
+local showEmoteActions
+
+local function emoteOption(emote, key, parent, icon)
+    return {
+        title = emote.Label,
+        description = ('/%s %s'):format(Config.emoteCommands[1] or 'e', emote.Command),
+        icon = icon,
+        arrow = true,
+        onSelect = function() showEmoteActions(emote, key, parent) end,
+    }
+end
+
+local function refreshFavorites()
+    local entries = {}
+    for key, saved in pairs(favorites) do
+        if saved == true and emoteIndex[key] then
+            entries[#entries + 1] = { key = key, emote = emoteIndex[key] }
+        end
+    end
+    table.sort(entries, function(a, b)
+        if a.emote.Label == b.emote.Label then return a.key < b.key end
+        return a.emote.Label < b.emote.Label
+    end)
+
+    local options = {}
+    local shortcuts = {
+        {
+            id = 'manage',
+            label = 'Gerenciar favoritos',
+            icon = 'list',
+            onSelect = function()
+                if not PlayerState.isLimited then pr_lib.showContext(favoriteMenuId) end
+            end,
+        },
+    }
+    for _, entry in ipairs(entries) do
+        local emote = entry.emote
+        options[#options + 1] = emoteOption(emote, entry.key, favoriteMenuId, 'star-fill')
+        shortcuts[#shortcuts + 1] = {
+            id = 'favorite:' .. entry.key,
+            label = emote.Label,
+            icon = 'star-fill',
+            onSelect = function() PlayEmote(emote) end,
+        }
+    end
+    if #options == 0 then
+        options[1] = { title = 'Nenhum favorito', description = 'Escolha um emote e selecione Favoritar.', readOnly = true }
+    end
+
+    pr_lib.registerContext({
+        id = favoriteMenuId,
+        title = 'Emotes favoritos',
+        menu = 'emotemenu_submenu_emotes',
+        options = options,
+    })
+    if Config.enableRadialMenu then
+        pr_lib.registerRadial({ id = favoriteRadialId, items = shortcuts })
+    end
+end
+
+showEmoteActions = function(emote, key, parent)
+    if PlayerState.isLimited or emoteIndex[key] ~= emote then return end
+
+    local actionId = 'emotemenu_emote_actions'
+    local options = {
+        { title = 'Reproduzir', icon = 'play-fill', onSelect = function() PlayEmote(emote) end },
+    }
+    if Config.enableEmotePreview and not emote.Scenario then
+        options[#options + 1] = {
+            title = 'Pré-visualizar',
+            icon = 'eye',
+            onSelect = function() preview.showEmote(emote) end,
+        }
+    end
+    options[#options + 1] = {
+        title = favorites[key] and 'Remover dos favoritos' or 'Favoritar',
+        icon = favorites[key] and 'star-fill' or 'star',
+        onSelect = function()
+            favorites[key] = not favorites[key] and true or nil
+            KVP.update('favorites', favorites)
+            refreshFavorites()
+            if parent == favoriteMenuId then pr_lib.showContext(parent)
+            else showEmoteActions(emote, key, parent) end
+        end,
+    }
+
+    pr_lib.registerContext({ id = actionId, title = emote.Label, menu = parent, options = options })
+    pr_lib.showContext(actionId)
+end
+
+local function emoteKey(category, emote)
+    return category.name .. ':' .. emote.Command
+end
 
 ---Close the emote menu
 function CloseMenu()
@@ -151,7 +251,7 @@ function RegisterMenu()
         expressionOptions[#expressionOptions + 1] = {
             title = expression.Label,
             description = ('/%s %s'):format(exprCmd, expression.Command),
-            icon = 'face-angry',
+            icon = 'emoji-angry',
             onSelect = function()
                 SetExpression(expression.Expression)
             end
@@ -206,7 +306,7 @@ function RegisterMenu()
         { title = locale('emote_options'), description = locale('open_emote_options'), icon = 'person', menu = 'emotemenu_submenu_emotes', arrow = true },
         { title = locale('walking_styles'), icon = 'person-walking', menu = 'emotemenu_walks', arrow = true },
         { title = locale('scenarios'), icon = 'person-walking-with-cane', menu = 'emotemenu_scenarios', arrow = true },
-        { title = locale('facial_expressions'), icon = 'face-angry', menu = 'emotemenu_expressions', arrow = true },
+        { title = locale('facial_expressions'), icon = 'emoji-angry', menu = 'emotemenu_expressions', arrow = true },
         { title = locale('cancel'), icon = 'ban', menu = 'emotemenu_cancel', arrow = true }
     }
 
@@ -236,6 +336,7 @@ function RegisterMenu()
     end)
 
     local emoteCategoryOptions = {
+        { title = 'Emotes favoritos', icon = 'star-fill', menu = favoriteMenuId, arrow = true },
         {
             title = locale('search'),
             description = locale('search_for_emotes'),
@@ -254,27 +355,17 @@ function RegisterMenu()
                 for i = 1, #Emotes do
                     local category = Emotes[i]
                     local foundCategoryOptions = {}
+                    local searchCatId = 'emotemenu_search_cat_' .. i
 
                     for k = 1, #category.options do
                         local emote = category.options[k]
-
-                        if not emote.Hide and (string.find(string.lower(emote.Label), searchTerm) or string.find(string.lower(emote.Command), searchTerm)) then
-                            foundCategoryOptions[#foundCategoryOptions + 1] = {
-                                title = emote.Label,
-                                description = ('/%s %s'):format(emoteCmd, emote.Command),
-                                onSelect = function()
-                                    if Config.enableEmotePreview and IsControlPressed(0, 38) then
-                                        preview.showEmote(emote)
-                                        return
-                                    end
-                                    PlayEmote(emote)
-                                end
-                            }
+                        if not emote.Hide and (emote.Label:lower():find(searchTerm, 1, true)
+                            or emote.Command:lower():find(searchTerm, 1, true)) then
+                            foundCategoryOptions[#foundCategoryOptions + 1] = emoteOption(emote, emoteKey(category, emote), searchCatId)
                         end
                     end
 
                     if #foundCategoryOptions > 0 then
-                        local searchCatId = 'emotemenu_search_cat_' .. i
                         pr_lib.registerContext({
                             id = searchCatId,
                             title = category.name,
@@ -320,6 +411,7 @@ function RegisterMenu()
         }
     end
 
+    emoteIndex = {}
     for i = 1, #Emotes do
         local category = Emotes[i]
 
@@ -327,7 +419,7 @@ function RegisterMenu()
             local emote = tbl[index]
             local keepEmote = true
 
-            if not DoesAnimDictExist(emote.Dictionary) then
+            if not animation.available(emote) then
                 keepEmote = false
             elseif (emote and emote.Options and emote.Options.Props) then
                 local props = emote.Options.Props
@@ -351,26 +443,16 @@ function RegisterMenu()
         end)
 
         local categoryEmoteOptions = {}
-
+        local categoryMenuId = 'emotemenu_cat_' .. i
         for k = 1, #category.options do
             local emote = category.options[k]
-
             if not emote.Hide then
-                categoryEmoteOptions[#categoryEmoteOptions + 1] = {
-                    title = emote.Label,
-                    description = ('/%s %s - %s'):format(emoteCmd, emote.Command, locale('hold_to_preview')),
-                    onSelect = function()
-                        if Config.enableEmotePreview and IsControlPressed(0, 38) then
-                            preview.showEmote(emote)
-                            return
-                        end
-                        PlayEmote(emote)
-                    end
-                }
+                local key = emoteKey(category, emote)
+                emoteIndex[key] = emote
+                categoryEmoteOptions[#categoryEmoteOptions + 1] = emoteOption(emote, key, categoryMenuId)
             end
         end
 
-        local categoryMenuId = 'emotemenu_cat_' .. i
         pr_lib.registerContext({
             id = categoryMenuId,
             title = category.name,
@@ -392,12 +474,14 @@ function RegisterMenu()
         menu = 'emotemenu_main_menu',
         options = emoteCategoryOptions
     })
+    refreshFavorites()
 end
 
 ---Register the radial menu
 function RegisterRadialMenu()
     local radialWalksOptions = {
         {
+            id = 'list',
             label = locale('view_list'),
             icon = 'list',
             onSelect = function()
@@ -405,6 +489,7 @@ function RegisterRadialMenu()
             end
         },
         {
+            id = 'reset',
             label = locale('cancel'),
             icon = 'ban',
             onSelect = ResetWalk
@@ -414,6 +499,7 @@ function RegisterRadialMenu()
     for k = 1, #Walks do
         local walk = Walks[k]
         radialWalksOptions[#radialWalksOptions + 1] = {
+            id = 'walk:' .. walk.Command,
             label = walk.Label,
             icon = 'person-walking',
             onSelect = function()
@@ -429,6 +515,7 @@ function RegisterRadialMenu()
 
     local radialExpressionsOptions = {
         {
+            id = 'list',
             label = locale('view_list'),
             icon = 'list',
             onSelect = function()
@@ -436,6 +523,7 @@ function RegisterRadialMenu()
             end
         },
         {
+            id = 'reset',
             label = locale('cancel'),
             icon = 'ban',
             onSelect = ResetExpression
@@ -445,8 +533,9 @@ function RegisterRadialMenu()
     for k = 1, #Expressions do
         local expression = Expressions[k]
         radialExpressionsOptions[#radialExpressionsOptions + 1] = {
+            id = 'expression:' .. expression.Command,
             label = expression.Label,
-            icon = 'face-angry',
+            icon = 'emoji-angry',
             onSelect = function()
                 SetExpression(expression.Expression)
             end
@@ -476,8 +565,14 @@ function RegisterRadialMenu()
             {
                 id = 'emotemenu_expressions_submenu',
                 label = locale('facial_expressions'),
-                icon = 'face-angry',
+                icon = 'emoji-angry',
                 menu = 'emotemenu_expressions'
+            },
+            {
+                id = 'emotemenu_favorites_submenu',
+                label = 'Favoritos',
+                icon = 'star-fill',
+                menu = favoriteRadialId
             },
             {
                 id = 'emotemenu_cancel',
